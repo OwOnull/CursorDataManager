@@ -1,0 +1,35 @@
+# Python 缓存与编译产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 运行时生成的数据（备份、日志、导出包都可能包含个人对话内容，不要提交）
+backups/
+logs/
+exports/
+*.bak
+*.zip
+*.vscdb
+*.vscdb-wal
+*.vscdb-shm
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
