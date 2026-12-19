@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,10 +32,18 @@ from cursor_data_manager.safety import (
     SchemaMismatchError,
     assert_cursor_not_running,
     backup_state_db,
+    check_disk_space,
     format_bytes,
     run_doctor,
 )
 from cursor_data_manager.scan import dir_size_bytes, scan_projects
+from cursor_data_manager.usage import (
+    analyze_state_db,
+    clean_checkpoints,
+    clean_orphans,
+    load_analysis,
+    save_analysis,
+)
 from cursor_data_manager.transfer import export_bundle, import_bundle, read_bundle_manifest
 
 
@@ -61,8 +70,8 @@ HTML_PAGE = """<!DOCTYPE html>
   /* IDEA 风格 46px 自定义标题栏 */
   header.titlebar { display:flex; align-items:center; height:46px; padding:0 0 0 12px; background:var(--panel); border-bottom:1px solid var(--border); user-select:none; gap:10px; flex-shrink:0; }
   header.titlebar h1 { margin:0; font-size:15px; font-weight:700; white-space:nowrap; }
-  .back-btn { display:none; }
-  .back-btn.show { display:inline-flex; align-items:center; gap:4px; }
+  .titlebar h1 { cursor:pointer; }
+  .titlebar h1:hover { color:var(--accent); }
   .drag-spacer { flex:1; height:100%; min-width:20px; }
   .hdr-right { display:flex; gap:4px; align-items:center; }
   .hdr-right button { padding:5px 10px; font-size:12px; white-space:nowrap; background:transparent; border:none; border-radius:6px; color:var(--text); }
@@ -88,8 +97,9 @@ HTML_PAGE = """<!DOCTYPE html>
   button.danger { background:#fff; border-color:#fecaca; color:#dc2626; }
   button.danger:hover { background:#dc2626; border-color:#dc2626; color:#fff; }
   button:disabled { opacity:.45; cursor:not-allowed; }
-  input[type=text], input[type=search] { background:#fff; color:var(--text); border:1px solid var(--border); height:32px; padding:0 10px; border-radius:7px; font-size:13px; line-height:1; outline:none; }
-  input[type=search]:focus { border-color:var(--accent); }
+  input[type=text], input[type=search], select { background:#fff; color:var(--text); border:1px solid var(--border); height:32px; padding:0 10px; border-radius:7px; font-size:13px; line-height:1; outline:none; }
+  input[type=text]:focus, input[type=search]:focus, select:focus, select:hover { border-color:var(--accent); }
+  select { cursor:pointer; appearance:none; -webkit-appearance:none; padding-right:28px; background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E") no-repeat right 10px center; }
 
   /* 页面视图切换 */
   .view { display:none; flex:1; overflow:hidden; }
@@ -178,15 +188,30 @@ HTML_PAGE = """<!DOCTYPE html>
   .modal-body select, .modal-body input[type=file] { font-size:13px; padding:6px 8px; border:1px solid var(--border); border-radius:7px; background:#fff; }
   .modal-foot { display:flex; justify-content:flex-end; gap:8px; padding:12px 18px; border-top:1px solid var(--border); background:var(--panel); }
   .info-box { background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:12px; color:var(--muted); line-height:1.7; }
+  .usage-panel { margin:18px 0 16px; }
+  .usage-head { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .busy-mask { position:fixed; inset:0; background:rgba(15,23,42,.42); display:none; align-items:center; justify-content:center; z-index:60; }
+  .busy-box { background:#fff; border-radius:12px; padding:22px 26px; width:460px; max-width:92vw; box-shadow:0 16px 40px rgba(15,23,42,.24); font-size:13px; line-height:1.6; display:flex; flex-direction:column; gap:12px; }
+  .busy-head { display:flex; align-items:center; gap:12px; }
+  .busy-title { font-size:15px; font-weight:600; color:var(--text); }
+  .busy-stage { font-size:12px; color:var(--muted); }
+  .busy-bar { width:100%; height:8px; background:#e2e8f0; border-radius:999px; overflow:hidden; position:relative; }
+  .busy-bar-fill { height:100%; width:0%; background:var(--accent); border-radius:999px; transition:width .25s ease; }
+  .busy-bar.indeterminate .busy-bar-fill { width:38%; position:absolute; animation:busySlide 1.2s ease-in-out infinite; }
+  @keyframes busySlide { 0% { left:-40%; } 100% { left:100%; } }
+  .busy-meta { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .busy-warn { background:#fffbeb; border:1px solid #fde68a; color:#92400e; border-radius:8px; padding:8px 10px; font-size:12px; line-height:1.5; }
+  .spinner { width:22px; height:22px; flex-shrink:0; border:3px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
 </style>
 </head>
 <body>
 <header class="titlebar">
-  <h1 class="pywebview-drag-region" ondblclick="winToggleMax()">Cursor Data Manager</h1>
+  <h1 onclick="goView('welcome')" title="返回首页">Cursor Data Manager</h1>
   <span id="statusBadge" class="badge neutral">检测中...</span>
   <div class="drag-spacer pywebview-drag-region" ondblclick="winToggleMax()"></div>
   <div class="hdr-right">
-    <button class="back-btn" id="btnBack" onclick="goView('welcome')">返回首页</button>
+    <button class="proj-only" id="btnCleanEmpty" onclick="deleteEmptyProjects()" title="一键清理所有仅有无标题记录、且无图片和 Transcript 的空项目">清理空项目</button>
     <button class="proj-only" id="btnTopImport" onclick="openImport()">导入 ZIP</button>
     <button class="proj-only" id="btnTopVacuum" onclick="doVacuum()" title="重建 state.vscdb 以真正回收删除对话后释放的磁盘空间">VACUUM 压缩</button>
     <button onclick="openFolder('global_storage')">数据目录</button>
@@ -211,8 +236,8 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="warnBoxHome" class="warnbox">检测到 Cursor 正在运行：当前仅支持只读扫描与导出。执行删除、清理、导入或 VACUUM 前请先完全退出 Cursor。</div>
     <div class="hero">
       <div>
-        <h2>选择要管理的 Cursor 数据方向</h2>
-        <div class="muted">先看清各部分占用，再进入对应模块安全清理或导出备份</div>
+        <h2 style="margin:0 0 4px;font-size:17px;font-weight:700;">Cursor 数据概览</h2>
+        <div class="muted" id="homeScanMeta">正在扫描 Cursor 各目录与文件占用...</div>
       </div>
       <button onclick="loadHome(true)">重新扫描</button>
     </div>
@@ -231,6 +256,18 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <div class="bar-track" id="barTrack"></div>
       <div class="bar-legend" id="barLegend"></div>
+    </div>
+
+    <div class="usage-panel">
+      <div class="usage-head">
+        <div>
+          <h3 style="margin:0 0 4px;font-size:17px;font-weight:700;">state.vscdb 内部占比</h3>
+          <div class="muted" id="homeUsageMeta">尚未分析 · 只读全库扫描（约 6 分钟），结果为缓存</div>
+        </div>
+        <button id="btnUsageStart" onclick="startUsageAnalysis()">开始分析</button>
+      </div>
+      <div id="usageProgress" class="info-box" style="display:none;margin:10px 0;"></div>
+      <div id="usageSummary" style="margin-top:10px;"></div>
     </div>
 
     <div class="dir-grid">
@@ -276,6 +313,10 @@ HTML_PAGE = """<!DOCTYPE html>
     <aside>
       <div class="aside-search">
         <input type="search" id="projFilter" placeholder="筛选项目..." style="width:100%" oninput="renderProjects()" />
+        <select id="projSort" onchange="renderProjects()" style="width:100%;margin-top:6px;">
+          <option value="db">按占用从大到小</option>
+          <option value="default">默认顺序</option>
+        </select>
       </div>
       <div id="projectList"><div class="list-loading">加载中...</div></div>
     </aside>
@@ -300,10 +341,6 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
   <footer class="statusbar">
     <span id="dbInfoSub"></span>
-    <label class="chk-label" title="删除、导入、VACUUM 前先备份 state.vscdb 到 backups 目录">
-      <input type="checkbox" id="backup" checked />
-      <span>写前备份 state.vscdb</span>
-    </label>
   </footer>
 </section>
 
@@ -387,6 +424,41 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal-mask" id="backupModal">
+  <div class="modal" style="width:480px;">
+    <div class="modal-head">
+      <span id="bkTitle">是否先备份？</span>
+    </div>
+    <div class="modal-body">
+      <div id="bkInfo" class="info-box" style="line-height:1.8;"></div>
+      <div class="muted" style="font-size:12px;margin-top:10px;line-height:1.6;">备份是完整复制整个 state.vscdb（所有项目的数据），只在你选择时才做；“不备份”将直接执行，无法通过备份还原。</div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeBackupAsk(null)">取消</button>
+      <button onclick="closeBackupAsk(false)">不备份，直接执行</button>
+      <button id="bkBackupBtn" class="primary" onclick="closeBackupAsk(true)">先备份再执行</button>
+    </div>
+  </div>
+</div>
+
+<div class="busy-mask" id="busyMask">
+  <div class="busy-box">
+    <div class="busy-head">
+      <div class="spinner"></div>
+      <div>
+        <div class="busy-title" id="busyTitle">正在处理...</div>
+        <div class="busy-stage" id="busyStage">请稍候</div>
+      </div>
+    </div>
+    <div class="busy-bar indeterminate" id="busyBar"><div class="busy-bar-fill" id="busyBarFill"></div></div>
+    <div class="busy-meta">
+      <span id="busyDetail">准备中...</span>
+      <span id="busyElapsed">已用时 0 秒</span>
+    </div>
+    <div class="busy-warn">操作进行中：<b>请勿关闭本窗口</b>，也<b>不要在此期间打开 Cursor</b>（数据库已加锁，等待完成即可）。</div>
+  </div>
+</div>
+
 <div class="ctx-menu" id="ctxMenu"></div>
 <div class="toast" id="toast"></div>
 <script>
@@ -412,23 +484,90 @@ function toast(msg, err=false) {
   t._h = setTimeout(() => t.style.display = 'none', 4500);
 }
 
+const WRITE_PREFIXES = ['/api/chats/', '/api/projects/', '/api/import?', '/api/vacuum', '/api/cleanup/run', '/api/images/delete', '/api/usage/clean'];
+let busyActive = false;
+let busyPollTimer = null;
+let busyStartMs = 0;
+
+function fmtElapsed(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  if (sec < 60) return `已用时 ${sec} 秒`;
+  return `已用时 ${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
+}
+
+async function pollTaskStatus() {
+  if (!busyActive) return;
+  $('busyElapsed').textContent = fmtElapsed((Date.now() - busyStartMs) / 1000);
+  try {
+    const res = await fetch('/api/task/status');
+    if (!res.ok) return;
+    const st = await res.json();
+    if (!st.running) return;
+    if (st.title) $('busyTitle').textContent = st.title;
+    if (st.stage) $('busyStage').textContent = st.stage;
+    if (st.detail) $('busyDetail').textContent = st.detail;
+    if (typeof st.percent === 'number') {
+      $('busyBar').classList.remove('indeterminate');
+      $('busyBarFill').style.width = `${Math.min(100, Math.max(0, st.percent))}%`;
+    } else {
+      $('busyBar').classList.add('indeterminate');
+      $('busyBarFill').style.width = '';
+    }
+  } catch {}
+}
+
+function showBusy() {
+  busyActive = true;
+  busyStartMs = Date.now();
+  const dbSize = statusData ? statusData.stateDbSizeHuman : '';
+  $('busyTitle').textContent = '正在执行写操作...';
+  $('busyStage').textContent = '准备执行...';
+  $('busyDetail').textContent = '请勿关闭窗口或打开 Cursor';
+  $('busyElapsed').textContent = '已用时 0 秒';
+  $('busyBar').classList.add('indeterminate');
+  $('busyBarFill').style.width = '';
+  $('busyMask').style.display = 'flex';
+  clearInterval(busyPollTimer);
+  busyPollTimer = setInterval(pollTaskStatus, 500);
+  pollTaskStatus();
+}
+
+function hideBusy() {
+  busyActive = false;
+  clearInterval(busyPollTimer);
+  busyPollTimer = null;
+  $('busyMask').style.display = 'none';
+}
+
+window.addEventListener('beforeunload', e => {
+  if (busyActive) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
 async function api(url, opts = {}) {
-  const res = await fetch(url, opts);
-  const isJson = (res.headers.get('content-type') || '').includes('application/json');
-  const data = isJson ? await res.json() : null;
-  if (!res.ok) throw new Error((data && data.error) || res.statusText);
-  return data;
+  const isWrite = opts.method === 'POST' && WRITE_PREFIXES.some(p => url.startsWith(p));
+  if (isWrite) showBusy();
+  try {
+    const res = await fetch(url, opts);
+    const isJson = (res.headers.get('content-type') || '').includes('application/json');
+    const data = isJson ? await res.json() : null;
+    if (!res.ok) throw new Error((data && data.error) || res.statusText);
+    return data;
+  } finally {
+    if (isWrite) hideBusy();
+  }
 }
 const post = (url, body) => api(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {})});
-const backupFlag = () => $('backup').checked;
-
 function goView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   $('view-' + name).classList.add('active');
-  $('btnBack').classList.toggle('show', name !== 'welcome');
   $('btnTopImport').classList.toggle('show', name === 'projects');
   $('btnTopVacuum').classList.toggle('show', name === 'projects');
+  $('btnCleanEmpty').classList.toggle('show', name === 'projects');
   if (name === 'projects' && !projectsLoaded) loadProjectsList();
+  if (name === 'welcome') loadUsageStatus();
   if (name === 'cache' || name === 'inspect') renderCleanupLists();
 }
 
@@ -475,6 +614,40 @@ function submitDialog() {
   else closeDialog(true);
 }
 
+let bkResolver = null;
+
+// 写操作前询问是否备份。返回 null=取消，否则 {backup: true|false}
+async function askBackup(opName) {
+  const st = await api('/api/status');
+  statusData = st;
+  const canBackup = st.backupEnough || !!st.sessionBackup;
+  $('bkTitle').textContent = `${opName}：是否先备份 state.vscdb？`;
+  let html =
+    `备份目录：${esc(st.backupDir)}<br>` +
+    `所需空间：约 ${esc(st.backupNeedHuman)}（与数据库同等大小）<br>` +
+    `备份目录所在磁盘可用：${esc(st.backupFreeHuman)}`;
+  if (st.sessionBackup) {
+    html += `<br><span style="color:#0369a1">本次启动已备份过，选择“先备份”将直接复用：${esc(st.sessionBackup)}</span>`;
+  } else if (!st.backupEnough) {
+    html += `<br><span style="color:#b91c1c">磁盘空间不足，无法完整备份</span>`;
+  }
+  $('bkInfo').innerHTML = html;
+  $('bkBackupBtn').disabled = !canBackup;
+  return new Promise(resolve => {
+    bkResolver = resolve;
+    $('backupModal').style.display = 'flex';
+  });
+}
+
+function closeBackupAsk(choice) {
+  $('backupModal').style.display = 'none';
+  if (bkResolver) {
+    const r = bkResolver;
+    bkResolver = null;
+    r(choice === null ? null : {backup: choice});
+  }
+}
+
 async function loadStatus() {
   const st = await api('/api/status');
   statusData = st;
@@ -501,6 +674,10 @@ async function loadHome(force=false) {
   $('cardCacheSize').textContent = d.cacheTotalHuman;
   $('cardInspectSize').textContent = d.inspectTotalHuman;
   $('barHint').textContent = `合计 ${d.totalHuman}`;
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const ts = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  $('homeScanMeta').textContent = `扫描于 ${ts} · 合计 ${d.totalHuman}（统计 Cursor 各目录与文件大小，秒级完成）`;
 
   const segs = [
     {label:'聊天主库 state.vscdb', bytes:d.stateDbBytes, color:'#0284c7'},
@@ -601,7 +778,9 @@ function renderProjects() {
   const q = $('projFilter').value.trim().toLowerCase();
   const list = $('projectList');
   list.innerHTML = '';
-  for (const p of projects) {
+  const sortByDb = $('projSort').value === 'db';
+  const ordered = sortByDb ? [...projects].sort((a, b) => (b.dbBytes || 0) - (a.dbBytes || 0)) : projects;
+  for (const p of ordered) {
     const label = p.folderPath || p.displayName || p.workspaceId;
     if (q && !(label + ' ' + p.workspaceId).toLowerCase().includes(q)) continue;
     const div = document.createElement('div');
@@ -612,8 +791,11 @@ function renderProjects() {
       e.preventDefault();
       showProjectContextMenu(e, p);
     };
+    const dbText = p.dbAnalyzedAt ? fmtKB(p.dbBytes) : '-';
+    const dbTip = p.dbAnalyzedAt ? `占用统计于 ${p.dbAnalyzedAt}（缓存）` : '占用未统计，请到首页开始分析';
     div.innerHTML = `<div class="proj-name">${esc(p.displayName)}</div>
-      <div class="muted">对话 ${p.conversationCount} · 记录 ${p.transcriptCount} · 图片 ${p.imageCount} (${fmtKB(p.imageBytes)})</div>`;
+      <div class="muted" title="${esc(dbTip)}">对话 ${p.conversationCount} · 记录 ${p.transcriptCount} · 占用 <span style="color:var(--accent)">${esc(dbText)}</span></div>
+      <div class="muted">图片 ${p.imageCount} (${fmtKB(p.imageBytes)})</div>`;
     list.appendChild(div);
   }
 }
@@ -621,7 +803,11 @@ function renderProjects() {
 function selectProject(wsId) {
   currentWs = wsId;
   const p = projects.find(x => x.workspaceId === wsId);
-  $('projectHeader').textContent = p ? `${p.displayName}（${p.folderPath || wsId}）` : wsId;
+  const title = p ? `${p.displayName}（${p.folderPath || wsId}）` : wsId;
+  const meta = (p && p.dbAnalyzedAt)
+    ? ` <span class="muted" style="font-size:12px;font-weight:400;">· 数据库占用 ${esc(fmtKB(p.dbBytes))} · 统计于 ${esc(p.dbAnalyzedAt)}（缓存）</span>`
+    : (p ? ' <span class="muted" style="font-size:12px;font-weight:400;">· 占用未统计，请到首页开始分析</span>' : '');
+  $('projectHeader').innerHTML = esc(title) + meta;
   renderProjects();
   refreshCurrent();
 }
@@ -676,6 +862,144 @@ function showProjectContextMenu(e, p) {
   ]);
 }
 
+// ---------- 对话空间分析（首页占比 + 项目/对话缓存占用） ----------
+let usageTimer = null;
+const usageNum = n => (n || 0).toLocaleString();
+
+async function loadUsageStatus() {
+  const st = await (await fetch('/api/usage/status')).json();
+  renderUsage(st);
+  if (st.running) startUsagePoll();
+}
+
+function startUsagePoll() {
+  clearInterval(usageTimer);
+  usageTimer = setInterval(async () => {
+    const st = await (await fetch('/api/usage/status')).json();
+    renderUsage(st);
+    if (!st.running) {
+      clearInterval(usageTimer);
+      usageTimer = null;
+      if (projectsLoaded) loadProjectsList().catch(() => {});
+    }
+  }, 1000);
+}
+
+async function startUsageAnalysis() {
+  try {
+    const r = await post('/api/usage/start', {});
+    if (!r.started) toast(r.reason || '无法开始分析', true);
+  } catch (err) { toast(err.message, true); }
+  loadUsageStatus();
+}
+
+function renderUsage(st) {
+  $('btnUsageStart').disabled = !!st.running;
+  $('btnUsageStart').textContent = st.running ? '分析中...' : (st.result ? '重新分析' : '开始分析');
+  const prog = $('usageProgress');
+  if (st.running) {
+    prog.style.display = 'block';
+    const sec = Math.max(0, Math.round(Date.now() / 1000 - st.startedAt));
+    prog.textContent = `分析中：${st.stage}（已用时 ${Math.floor(sec / 60)} 分 ${sec % 60} 秒）。可以先去做别的事，完成后会自动刷新。`;
+  } else if (st.error) {
+    prog.style.display = 'block';
+    prog.textContent = '分析失败：' + st.error;
+  } else {
+    prog.style.display = 'none';
+  }
+
+  const r = st.result;
+  if (!r) {
+    $('homeUsageMeta').textContent = st.running ? '正在只读分析整个数据库，请稍候...' : '尚未分析 · 只读全库扫描（约 6 分钟），结果为缓存';
+    $('usageSummary').innerHTML = '';
+    return;
+  }
+  $('homeUsageMeta').textContent = `缓存于 ${r.analyzedAt} · 共 ${usageNum(r.totalRows)} 行 · 约 ${fmtKB(r.totalBytes)}（只读分析约 6 分钟，清理后请重新分析）`;
+
+  const cats = Object.entries(r.categories).map(([name, v]) => {
+    const pct = r.totalBytes ? (v.bytes / r.totalBytes * 100) : 0;
+    return `<tr>
+      <td>${esc(name)}</td>
+      <td style="text-align:right">${usageNum(v.count)}</td>
+      <td style="text-align:right">${fmtKB(v.bytes)}</td>
+      <td style="width:38%"><div class="bar-track" style="height:8px;"><div style="height:100%;width:${pct.toFixed(1)}%;background:var(--accent);border-radius:999px;"></div></div></td>
+    </tr>`;
+  }).join('');
+
+  const orphan = r.orphanOwnerCount
+    ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:10px;">
+         <span class="muted">孤儿残留：${r.orphanOwnerCount} 个已不存在对话的遗留数据，共 ${fmtKB(r.orphanBytes)}（不影响正常对话）</span>
+         <button class="danger" onclick="cleanUsageOrphans()">清理孤儿数据</button>
+       </div>`
+    : `<div class="muted" style="margin-top:10px;">未发现孤儿残留。</div>`;
+
+  $('usageSummary').innerHTML = `
+    <table>
+      <thead><tr><th>数据类别</th><th style="text-align:right">行数</th><th style="text-align:right">大小</th><th>占比</th></tr></thead>
+      <tbody>${cats}</tbody>
+    </table>
+    ${orphan}`;
+}
+
+async function cleanUsageOrphans() {
+  if (cursorRunning) return toast('请先完全退出 Cursor 再清理', true);
+  const ok = await uiConfirm(
+    '清理孤儿数据',
+    '删除所属对话已不存在的残留数据（bubbleId / checkpointId / composerData 等）。\\n\\n不会影响任何仍然存在的对话。',
+    '清理孤儿数据',
+    true
+  );
+  if (!ok) return;
+  const bk = await askBackup('清理孤儿数据');
+  if (!bk) return;
+  try {
+    const r = await post('/api/usage/clean-orphans', {dryRun: false, backup: bk.backup});
+    toast(`已清理 ${usageNum(r.composerCount)} 个孤儿对话的 ${usageNum(r.rows)} 行数据。占用统计仍为旧数据，请重新分析`);
+    loadUsageStatus();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function cleanChatCheckpoints(ids) {
+  if (!ids.length) return toast('请先勾选对话', true);
+  if (cursorRunning) return toast('请先完全退出 Cursor 再清理快照', true);
+  const bytes = ids.reduce((s, id) => s + ((chats.find(c => c.composerId === id) || {}).dbCheckpointBytes || 0), 0);
+  const ok = await uiConfirm(
+    '清理代码快照',
+    `将删除 ${ids.length} 个对话的代码快照（检查点），约 ${fmtKB(bytes)}。\\n\\n聊天消息会保留；但这些对话里“回滚到某个检查点”的功能将不可用。`,
+    '清理快照',
+    true
+  );
+  if (!ok) return;
+  const bk = await askBackup('清理代码快照');
+  if (!bk) return;
+  try {
+    const r = await post('/api/usage/clean-checkpoints', {composerIds: ids, dryRun: false, backup: bk.backup});
+    toast(`已删除 ${usageNum(r.rows)} 条快照。占用统计仍为旧数据，请到首页重新分析`);
+    loadChats();
+  } catch (err) { toast(err.message, true); }
+}
+
+async function deleteEmptyProjects() {
+  if (cursorRunning) return toast('请先完全退出 Cursor 再执行清理', true);
+  try {
+    const preview = await post('/api/projects/delete-empty', {dryRun: true});
+    if (!preview.projectCount) return toast('没有发现可清理的空项目');
+    const ok = await uiConfirm(
+      '一键清理空项目',
+      `扫描到 ${preview.projectCount} 个空项目（共 ${preview.conversationCount} 条“(无标题)”空记录，均不含任何有标题对话、图片或 Transcript）。\\n\\n确认一键全部删除？不会影响任何正常项目。`,
+      '一键清理',
+      true
+    );
+    if (!ok) return;
+    const bk = await askBackup('一键清理空项目');
+    if (!bk) return;
+    const r = await post('/api/projects/delete-empty', {dryRun: false, backup: bk.backup});
+    toast(`已清理 ${r.projectCount} 个空项目（删除 ${r.headers} 条记录、${r.kv} 行 KV）`);
+    await loadProjectsList();
+    await loadHome(true);
+  } catch (err) { toast(err.message, true); }
+}
+
 async function deleteProjectUntitled(p) {
   const ok = await uiConfirm(
     '删除无标题记录',
@@ -684,8 +1008,10 @@ async function deleteProjectUntitled(p) {
     true
   );
   if (!ok) return;
+  const bk = await askBackup('删除无标题记录');
+  if (!bk) return;
   try {
-    const r = await post('/api/projects/delete-untitled', {workspaceId: p.workspaceId, backup: backupFlag()});
+    const r = await post('/api/projects/delete-untitled', {workspaceId: p.workspaceId, backup: bk.backup});
     if (r.headers === 0) {
       toast('该项目下没有无标题记录');
     } else {
@@ -709,8 +1035,10 @@ async function deleteWholeProject(p) {
     true
   );
   if (!ok) return;
+  const bk = await askBackup('删除整个项目数据');
+  if (!bk) return;
   try {
-    const r = await post('/api/projects/delete', {workspaceId: p.workspaceId, backup: backupFlag(), alsoImages: true, alsoTranscripts: true});
+    const r = await post('/api/projects/delete', {workspaceId: p.workspaceId, backup: bk.backup, alsoImages: true, alsoTranscripts: true});
     toast(`已删除项目数据：对话 ${r.headers} 条、KV ${r.kv} 行、图片 ${r.deletedImages} 张`);
     if (currentWs === p.workspaceId) {
       currentWs = null;
@@ -769,20 +1097,23 @@ async function loadChats() {
     <td>${esc(c.name)}</td>
     <td class="muted nowrap">${esc(c.unifiedMode || '-')}</td>
     <td class="nowrap" style="font-size:12px;">${fmtDiff(c)}</td>
+    <td class="nowrap" style="font-size:12px;">${c.dbBytes ? fmtKB(c.dbBytes) : '<span class="muted">-</span>'}${c.dbMessageCount > 50000 ? ' <span class="badge warn" title="消息条数异常偏多，可能是 Agent 循环产生的垃圾数据">消息异常多</span>' : ''}</td>
     <td class="nowrap">${c.isArchived ? '<span class="badge neutral">已归档</span>' : '<span class="badge ok">正常</span>'}</td>
     <td class="muted nowrap">${esc(c.lastUpdatedAtIso || c.createdAtIso || '-')}</td>
   </tr>`).join('');
+  const stamp = chats.length ? chats[0].dbAnalyzedAt : null;
   $('contentArea').innerHTML = `<table>
     <thead><tr>
       <th style="width:36px"><input type="checkbox" id="chkHeaderAll" onclick="toggleSelectAll()" /></th>
       <th>标题</th>
       <th class="nowrap" style="min-width:76px">模式</th>
       <th class="nowrap" style="min-width:120px">改动</th>
+      <th class="nowrap" style="min-width:90px" title="数据库中该对话的消息与代码快照大小（缓存数据）">占用</th>
       <th class="nowrap">状态</th>
       <th class="nowrap">更新时间</th>
     </tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="muted">暂无对话</td></tr>'}</tbody></table>
-    <p class="muted" style="margin-top:8px;">最多显示 200 条 · 右键任意对话可进行重命名、导出、归档或删除</p>`;
+    <tbody>${rows || '<tr><td colspan="7" class="muted">暂无对话</td></tr>'}</tbody></table>
+    <p class="muted" style="margin-top:8px;">最多显示 200 条 · 右键任意对话可进行重命名、导出、归档、清理快照或删除 · ${stamp ? `占用数据统计于 ${esc(stamp)}（缓存，清理后请到首页重新分析）` : '占用未统计，请到首页开始分析'}</p>`;
   updateSelectToggleBtn();
 }
 
@@ -819,6 +1150,9 @@ $('contentArea').addEventListener('contextmenu', e => {
     {label: c.isArchived ? '取消归档当前项' : '归档当前项', disabled: cursorRunning, action: () => batchArchive([c.composerId], !c.isArchived)},
     {label: hasSel ? `归档选中项 (${selIds.length})` : '归档选中项', disabled: cursorRunning || !hasSel, action: () => batchArchive(selIds, true)},
     {label: hasSel ? `取消归档选中项 (${selIds.length})` : '取消归档选中项', disabled: cursorRunning || !hasSel, action: () => batchArchive(selIds, false)},
+    {sep: true},
+    {label: '清理代码快照（当前项）', danger: true, disabled: cursorRunning || !c.dbCheckpointBytes, action: () => cleanChatCheckpoints([c.composerId])},
+    {label: hasSel ? `清理代码快照（选中 ${selIds.length}）` : '清理代码快照（选中项）', danger: true, disabled: cursorRunning || !hasSel, action: () => cleanChatCheckpoints(selIds)},
     {sep: true},
     {label: '删除当前项', danger: true, disabled: cursorRunning, action: () => deleteChatIds([c.composerId])},
     {label: hasSel ? `删除选中项 (${selIds.length})` : '删除选中项', danger: true, disabled: cursorRunning || !hasSel, action: () => deleteChatIds(selIds)},
@@ -860,8 +1194,10 @@ async function batchArchive(ids, isArchived) {
 async function deleteChatIds(ids) {
   if (!ids.length) return toast('请先勾选要删除的对话', true);
   if (!(await uiConfirm('确认删除对话', `确认删除选中的 ${ids.length} 条对话及其关联数据？\\n\\n删除后如需真正缩小 state.vscdb 文件体积，请执行顶部的“VACUUM 压缩”。`, '确认删除', true))) return;
+  const bk = await askBackup('删除对话');
+  if (!bk) return;
   try {
-    const r = await post('/api/chats/delete', {ids, backup: backupFlag()});
+    const r = await post('/api/chats/delete', {ids, backup: bk.backup});
     toast(`已删除 ${r.headers} 条对话、${r.kv} 行 KV`);
     loadChats(); loadHome(true);
   } catch (err) { toast(err.message, true); }
@@ -923,10 +1259,12 @@ async function inspectImport(input) {
 
 async function doImport() {
   if (!importBuf) return toast('请先选择有效的数据包', true);
+  const bk = await askBackup('导入备份包');
+  if (!bk) return;
   const target = $('importTarget').value;
   const params = new URLSearchParams({
     conflict: $('importConflict').value,
-    backup: backupFlag() ? '1' : '0',
+    backup: bk.backup ? '1' : '0',
     images: $('importImages').checked ? '1' : '0',
     transcripts: $('importTranscripts').checked ? '1' : '0',
   });
@@ -957,8 +1295,10 @@ async function doVacuum() {
     false
   );
   if (!ok) return;
+  const bk = await askBackup('VACUUM 压缩');
+  if (!bk) return;
   try {
-    const r = await post('/api/vacuum', {backup: backupFlag()});
+    const r = await post('/api/vacuum', {backup: bk.backup});
     toast(`VACUUM 完成，回收 ${fmtKB(r.reclaimed_bytes)}`);
     await loadHome(true);
   } catch (err) { toast(err.message, true); }
@@ -979,9 +1319,16 @@ async function winToggleMax() {
     $('btnWinMax').title = maxed ? '还原' : '最大化';
   }
 }
-function winClose() { if (window.pywebview && window.pywebview.api) window.pywebview.api.close(); }
+function winClose() {
+  if (busyActive) {
+    toast('正在写入数据库，请等待当前操作完成后再关闭窗口', true);
+    return;
+  }
+  if (window.pywebview && window.pywebview.api) window.pywebview.api.close();
+}
 
 loadHome(false).catch(err => toast(err.message, true));
+loadUsageStatus().catch(() => {});
 </script>
 </body>
 </html>
@@ -1006,10 +1353,96 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
         resolved = p.resolve()
         return any(resolved.is_relative_to(root) for root in allowed_open_roots)
 
+    # state.vscdb 可能有几十 GB，同一次启动只做一次完整备份
+    session_backup: dict[str, str | None] = {"path": None}
+    write_lock = threading.Lock()
+    write_titles: dict[str, str] = {
+        "/api/chats/edit": "正在更新对话信息",
+        "/api/chats/batch-archive": "正在批量更新归档状态",
+        "/api/chats/delete": "正在删除选中的对话",
+        "/api/projects/delete-untitled": "正在删除无标题记录",
+        "/api/projects/delete-empty": "正在一键清理空项目",
+        "/api/projects/delete": "正在删除整个项目数据",
+        "/api/images/delete": "正在删除图片资源",
+        "/api/import": "正在导入备份包",
+        "/api/vacuum": "正在压缩数据库 (VACUUM)",
+        "/api/cleanup/run": "正在清理缓存与日志",
+    }
+    write_titles["/api/usage/clean-orphans"] = "正在清理孤儿数据"
+    write_titles["/api/usage/clean-checkpoints"] = "正在清理对话代码快照"
+    usage_path = PROJECT_ROOT / "logs" / "usage_last.json"
+    usage_state: dict[str, object] = {"running": False, "stage": "", "error": None, "startedAt": 0.0}
+
+    def run_usage_analysis() -> None:
+        usage_state.update(running=True, stage="准备中...", error=None, startedAt=time.time())
+
+        def prog(n: int, msg: str) -> None:
+            usage_state["stage"] = msg
+
+        try:
+            res = analyze_state_db(paths.state_db, progress=prog)
+            save_analysis(res, usage_path)
+        except Exception as exc:  # noqa: BLE001 - 将错误展示给界面
+            usage_state["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            usage_state["running"] = False
+
+    task_state: dict[str, object] = {
+        "running": False,
+        "title": "",
+        "stage": "",
+        "percent": None,
+        "detail": "",
+        "startedAt": 0.0,
+    }
+
+    def set_task(stage: str, detail: str = "", percent: float | None = None) -> None:
+        task_state["stage"] = stage
+        task_state["detail"] = detail
+        task_state["percent"] = percent
+
+    def backup_status() -> dict:
+        """供前端“是否备份”弹窗使用：备份目录、所需空间、所在盘剩余空间、本次启动已有的备份。"""
+        db_size = paths.state_db.stat().st_size if paths.state_db.exists() else 0
+        need = db_size + 50 * 1024 * 1024
+        enough, free = check_disk_space(DEFAULT_BACKUP_DIR, need)
+        existing = session_backup["path"]
+        if existing and not Path(existing).exists():
+            existing = None
+            session_backup["path"] = None
+        return {
+            "backupNeedHuman": format_bytes(need),
+            "backupFreeHuman": format_bytes(free),
+            "backupEnough": enough,
+            "sessionBackup": existing,
+        }
+
     def backup_if_needed(flag: bool) -> str | None:
         if not flag:
+            set_task("正在写入数据库...", "SQLite 正在执行写入，请勿关闭窗口或打开 Cursor", None)
             return None
-        return str(backup_state_db(paths.state_db, DEFAULT_BACKUP_DIR))
+        existing = session_backup["path"]
+        if existing and Path(existing).exists():
+            set_task("已复用本次启动的备份，正在写入数据库...", "SQLite 正在执行写入，请勿关闭窗口或打开 Cursor", None)
+            return existing
+        last_report = [0.0]
+
+        def on_prog(copied: int, total: int) -> None:
+            now = time.monotonic()
+            if copied < total and (now - last_report[0]) < 0.2:
+                return
+            last_report[0] = now
+            pct = round((copied / total * 100.0), 1) if total > 0 else 100.0
+            set_task(
+                f"第 1/2 步：正在备份 state.vscdb（{pct:.1f}%）",
+                f"已复制 {format_bytes(copied)} / {format_bytes(total)}",
+                pct,
+            )
+
+        dest = str(backup_state_db(paths.state_db, DEFAULT_BACKUP_DIR, on_progress=on_prog))
+        session_backup["path"] = dest
+        set_task("第 2/2 步：备份完成，正在写入数据库...", "SQLite 正在执行写入，请勿关闭窗口或打开 Cursor", None)
+        return dest
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -1050,6 +1483,28 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
             try:
                 if parsed.path == "/":
                     self._send(HTTPStatus.OK, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                elif parsed.path == "/api/usage/status":
+                    self._json(
+                        {
+                            "running": bool(usage_state["running"]),
+                            "stage": usage_state["stage"],
+                            "error": usage_state["error"],
+                            "startedAt": usage_state["startedAt"],
+                            "result": load_analysis(usage_path),
+                        }
+                    )
+                elif parsed.path == "/api/task/status":
+                    started = float(task_state["startedAt"] or 0.0)
+                    self._json(
+                        {
+                            "running": bool(task_state["running"]),
+                            "title": task_state["title"],
+                            "stage": task_state["stage"],
+                            "percent": task_state["percent"],
+                            "detail": task_state["detail"],
+                            "elapsedSec": round(time.time() - started, 1) if task_state["running"] and started else 0,
+                        }
+                    )
                 elif parsed.path == "/api/status":
                     rep = run_doctor(paths.state_db)
                     self._json(
@@ -1063,6 +1518,7 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                             "schemaOk": rep.schema_ok,
                             "schemaMessage": rep.schema_message,
                             "backupDir": str(DEFAULT_BACKUP_DIR),
+                            **backup_status(),
                         }
                     )
                 elif parsed.path == "/api/cleanup/scan":
@@ -1093,12 +1549,34 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                         }
                     )
                 elif parsed.path == "/api/projects":
-                    self._json([p.to_dict() for p in scan_projects(paths)])
+                    # 占用数据来自缓存（logs/usage_last.json），会附带统计日期
+                    usage = load_analysis(usage_path) or {}
+                    ws_map = usage.get("workspaces", {})
+                    stamp = usage.get("analyzedAt")
+                    out = []
+                    for p in scan_projects(paths):
+                        d = p.to_dict()
+                        d["dbBytes"] = ws_map.get(p.workspace_id, {}).get("bytes", 0)
+                        d["dbAnalyzedAt"] = stamp
+                        out.append(d)
+                    self._json(out)
                 elif parsed.path == "/api/chats":
                     ws = qs.get("workspace", [None])[0] or None
                     search = qs.get("search", [None])[0] or None
                     convs = list_conversations(paths.state_db, workspace_id=ws, search=search, limit=200)
-                    self._json([c.to_dict() for c in convs])
+                    usage = load_analysis(usage_path) or {}
+                    comp_map = {c["composerId"]: c for c in usage.get("composers", [])}
+                    stamp = usage.get("analyzedAt")
+                    rows = []
+                    for c in convs:
+                        d = c.to_dict()
+                        u = comp_map.get(c.composer_id, {})
+                        d["dbBytes"] = u.get("totalBytes", 0)
+                        d["dbMessageCount"] = u.get("messageCount", 0)
+                        d["dbCheckpointBytes"] = u.get("checkpointBytes", 0)
+                        d["dbAnalyzedAt"] = stamp
+                        rows.append(d)
+                    self._json(rows)
                 elif parsed.path == "/api/images":
                     ws = qs.get("workspace", [None])[0] or None
                     self._json([m.to_dict() for m in list_project_images(paths, workspace_id=ws)])
@@ -1131,6 +1609,30 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                 self._handle_error(exc)
 
         def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            if path not in write_titles:
+                self._do_post()
+                return
+            if not write_lock.acquire(blocking=False):
+                self._json(
+                    {"error": "已有写操作正在进行（可能正在备份数据库），请等它完成后再试"},
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            task_state["running"] = True
+            task_state["title"] = write_titles[path]
+            task_state["stage"] = "准备执行..."
+            task_state["percent"] = None
+            task_state["detail"] = "请勿关闭窗口或打开 Cursor"
+            task_state["startedAt"] = time.time()
+            try:
+                self._do_post()
+            finally:
+                task_state["running"] = False
+                task_state["percent"] = None
+                write_lock.release()
+
+        def _do_post(self) -> None:
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             try:
@@ -1164,9 +1666,80 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                 elif parsed.path == "/api/chats/delete":
                     assert_cursor_not_running()
                     body = self._read_json()
-                    backup = backup_if_needed(bool(body.get("backup", True)))
+                    backup = backup_if_needed(bool(body.get("backup", False)))
                     res = delete_conversations(paths.state_db, list(body.get("ids", [])), dry_run=False)
                     self._json({**res, "backup": backup})
+                elif parsed.path == "/api/usage/start":
+                    if usage_state["running"]:
+                        self._json({"started": False, "reason": "分析已在进行中"})
+                    else:
+                        threading.Thread(target=run_usage_analysis, daemon=True).start()
+                        self._json({"started": True})
+                elif parsed.path == "/api/usage/clean-orphans":
+                    body = self._read_json()
+                    dry_run = bool(body.get("dryRun", False))
+                    cached = load_analysis(usage_path)
+                    if not cached:
+                        raise ValueError("请先运行一次“开始分析”，再清理孤儿数据")
+                    if not dry_run:
+                        assert_cursor_not_running()
+                    owner_ids = list(cached.get("orphanOwnerIds", []))
+                    if dry_run:
+                        self._json(clean_orphans(paths.state_db, owner_ids, dry_run=True))
+                        return
+                    backup = backup_if_needed(bool(body.get("backup", False)))
+                    self._json({**clean_orphans(paths.state_db, owner_ids, dry_run=False), "backup": backup})
+                elif parsed.path == "/api/usage/clean-checkpoints":
+                    body = self._read_json()
+                    ids = [str(x) for x in (body.get("composerIds") or [])]
+                    if body.get("composerId"):
+                        ids.append(str(body["composerId"]))
+                    if not ids:
+                        raise ValueError("未指定对话")
+                    dry_run = bool(body.get("dryRun", False))
+                    if dry_run:
+                        results = [clean_checkpoints(paths.state_db, cid, dry_run=True) for cid in ids]
+                        self._json({"dryRun": True, "conversationCount": len(ids), "rows": sum(r["rows"] for r in results)})
+                        return
+                    assert_cursor_not_running()
+                    backup = backup_if_needed(bool(body.get("backup", False)))
+                    results = [clean_checkpoints(paths.state_db, cid, dry_run=False) for cid in ids]
+                    self._json(
+                        {
+                            "dryRun": False,
+                            "conversationCount": len(ids),
+                            "rows": sum(r["rows"] for r in results),
+                            "backup": backup,
+                        }
+                    )
+                elif parsed.path == "/api/projects/delete-empty":
+                    body = self._read_json()
+                    dry_run = bool(body.get("dryRun", False))
+                    if not dry_run:
+                        assert_cursor_not_running()
+                    projs = scan_projects(paths)
+                    all_convs = list_conversations(paths.state_db)
+                    by_ws: dict[str, list] = {}
+                    for c in all_convs:
+                        by_ws.setdefault(c.workspace_id or "", []).append(c)
+                    target_ws: list[str] = []
+                    target_ids: list[str] = []
+                    for p in projs:
+                        ws_convs = by_ws.get(p.workspace_id, [])
+                        if (
+                            ws_convs
+                            and p.image_count == 0
+                            and p.transcript_count == 0
+                            and all(c.name == "(无标题)" for c in ws_convs)
+                        ):
+                            target_ws.append(p.workspace_id)
+                            target_ids.extend(c.composer_id for c in ws_convs)
+                    if dry_run:
+                        self._json({"projectCount": len(target_ws), "conversationCount": len(target_ids)})
+                        return
+                    backup = backup_if_needed(bool(body.get("backup", False))) if target_ids else None
+                    res = delete_conversations(paths.state_db, target_ids, dry_run=False) if target_ids else {"headers": 0, "kv": 0}
+                    self._json({"projectCount": len(target_ws), **res, "backup": backup})
                 elif parsed.path == "/api/projects/delete-untitled":
                     assert_cursor_not_running()
                     body = self._read_json()
@@ -1178,7 +1751,7 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                     if not untitled_ids:
                         self._json({"headers": 0, "kv": 0, "backup": None})
                         return
-                    backup = backup_if_needed(bool(body.get("backup", True)))
+                    backup = backup_if_needed(bool(body.get("backup", False)))
                     res = delete_conversations(paths.state_db, untitled_ids, dry_run=False)
                     self._json({**res, "backup": backup})
                 elif parsed.path == "/api/projects/delete":
@@ -1189,7 +1762,7 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                         raise ValueError("缺少 workspaceId")
                     convs = list_conversations(paths.state_db, workspace_id=ws_id)
                     all_ids = [c.composer_id for c in convs]
-                    backup = backup_if_needed(bool(body.get("backup", True))) if all_ids else None
+                    backup = backup_if_needed(bool(body.get("backup", False))) if all_ids else None
                     db_res = delete_conversations(paths.state_db, all_ids, dry_run=False) if all_ids else {"headers": 0, "kv": 0}
                     deleted_transcripts = 0
                     if body.get("alsoTranscripts", True):
@@ -1252,7 +1825,7 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                         raise ValueError("冲突策略只能是 skip 或 overwrite")
                     restore_images = qs.get("images", ["1"])[0] == "1"
                     restore_transcripts = qs.get("transcripts", ["1"])[0] == "1"
-                    backup = backup_if_needed(qs.get("backup", ["1"])[0] == "1")
+                    backup = backup_if_needed(qs.get("backup", ["0"])[0] == "1")
                     raw = self._read_body()
                     with tempfile.TemporaryDirectory() as tmp:
                         bundle = Path(tmp) / "upload.zip"
@@ -1269,8 +1842,14 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                 elif parsed.path == "/api/vacuum":
                     assert_cursor_not_running()
                     body = self._read_json()
-                    backup = backup_if_needed(bool(body.get("backup", True)))
-                    self._json({**vacuum_db(paths.state_db), "backup": backup})
+                    backup = backup_if_needed(bool(body.get("backup", False)))
+                    db_size = paths.state_db.stat().st_size if paths.state_db.exists() else 0
+                    set_task(
+                        "正在执行 SQLite VACUUM 压缩（无百分比进度，请耐心等待）",
+                        f"数据库约 {format_bytes(db_size)}，临时文件位于备份目录，几十 GB 通常需要数分钟至十几分钟",
+                        None,
+                    )
+                    self._json({**vacuum_db(paths.state_db, temp_dir=DEFAULT_BACKUP_DIR), "backup": backup})
                 elif parsed.path == "/api/open-folder":
                     body = self._read_json()
                     target = _resolve_open_target(
@@ -1288,7 +1867,9 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
             except Exception as exc:
                 self._handle_error(exc)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.is_busy = lambda: bool(task_state["running"])  # type: ignore[attr-defined]
+    return server
 
 
 def _resolve_open_target(
@@ -1393,10 +1974,13 @@ def run_desktop(paths: CursorPaths) -> None:
                         win_ref["maximized"] = True
                     return bool(win_ref["maximized"])
 
-                def close(self) -> None:
+                def close(self) -> bool:
+                    if getattr(server, "is_busy", lambda: False)():
+                        return False
                     win = win_ref["win"]
                     if win is not None:
                         win.destroy()
+                    return True
 
             win = webview.create_window(
                 "Cursor Data Manager",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -457,21 +458,56 @@ def import_conversations_db(
         conn.close()
 
 
-def vacuum_db(state_db: Path) -> dict[str, int]:
-    """Run SQLite VACUUM to reclaim disk space. Checks free space first."""
+def vacuum_db(state_db: Path, temp_dir: Path | None = None) -> dict[str, int]:
+    """Run SQLite VACUUM to reclaim disk space.
+
+    When temp_dir is provided (e.g. backups dir on another drive), uses
+    `VACUUM INTO` to build the compacted DB on temp_dir first, then overwrites
+    state_db in-place so the source drive does not need 1.1x free space.
+    """
     ensure_schema(state_db)
     before = state_db.stat().st_size
-    ok, free = check_disk_space(state_db, int(before * 1.1))
-    if not ok:
-        raise DiskSpaceError(
-            f"磁盘剩余空间不足以执行 VACUUM：数据库 {format_bytes(before)}，"
-            f"需要约 {format_bytes(int(before * 1.1))}，当前可用 {format_bytes(free)}"
-        )
-    conn = sqlite3.connect(str(state_db), isolation_level=None, timeout=60.0)
-    try:
-        conn.execute("VACUUM")
-    finally:
-        conn.close()
+    if temp_dir is not None:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        ok, free = check_disk_space(temp_dir, int(before * 1.1))
+        if not ok:
+            raise DiskSpaceError(
+                f"临时目录（{temp_dir}）所在磁盘空间不足以执行 VACUUM：数据库 {format_bytes(before)}，"
+                f"需要约 {format_bytes(int(before * 1.1))}，当前可用 {format_bytes(free)}"
+            )
+        tmp_db = temp_dir / f".vacuum_tmp_{int(time.time())}.vscdb"
+        conn = sqlite3.connect(str(state_db), isolation_level=None, timeout=60.0)
+        try:
+            escaped = str(tmp_db).replace("'", "''")
+            conn.execute(f"VACUUM INTO '{escaped}'")
+        except Exception:
+            tmp_db.unlink(missing_ok=True)
+            raise
+        finally:
+            conn.close()
+        # 清理原库的 -wal / -shm，再用压缩后的文件原地覆写 state_db（不额外占 C 盘空间）
+        for suffix in ("-wal", "-shm"):
+            Path(str(state_db) + suffix).unlink(missing_ok=True)
+        buf_size = 16 * 1024 * 1024
+        with tmp_db.open("rb") as src_f, state_db.open("wb") as dst_f:
+            while True:
+                chunk = src_f.read(buf_size)
+                if not chunk:
+                    break
+                dst_f.write(chunk)
+        tmp_db.unlink(missing_ok=True)
+    else:
+        ok, free = check_disk_space(state_db, int(before * 1.1))
+        if not ok:
+            raise DiskSpaceError(
+                f"磁盘剩余空间不足以执行 VACUUM：数据库 {format_bytes(before)}，"
+                f"需要约 {format_bytes(int(before * 1.1))}，当前可用 {format_bytes(free)}"
+            )
+        conn = sqlite3.connect(str(state_db), isolation_level=None, timeout=60.0)
+        try:
+            conn.execute("VACUUM")
+        finally:
+            conn.close()
     after = state_db.stat().st_size
     return {
         "before_bytes": before,

@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 
 EXIT_OK = 0
@@ -131,7 +132,11 @@ def run_doctor(state_db: Path) -> SafetyReport:
     )
 
 
-def backup_state_db(state_db: Path, backup_dir: Path) -> Path:
+def backup_state_db(
+    state_db: Path,
+    backup_dir: Path,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
     """Copy state.vscdb (and -wal/-shm if present) to backup_dir with timestamp."""
     if not state_db.exists():
         raise FileNotFoundError(f"未找到数据库文件: {state_db}")
@@ -139,12 +144,38 @@ def backup_state_db(state_db: Path, backup_dir: Path) -> Path:
     db_size = state_db.stat().st_size
     ok, free = check_disk_space(backup_dir, db_size + 50 * 1024 * 1024)
     if not ok:
+        old_backups = [p for p in backup_dir.glob("state.vscdb.*.bak") if p.is_file()]
+        old_bytes = sum(p.stat().st_size for p in old_backups)
+        hint = (
+            f"；备份目录中已有 {len(old_backups)} 个旧备份，共 {format_bytes(old_bytes)}，"
+            "可删除不需要的旧备份后重试"
+            if old_backups
+            else ""
+        )
         raise DiskSpaceError(
-            f"备份目录所在磁盘空间不足: 需要 {format_bytes(db_size)}，可用 {format_bytes(free)}"
+            f"备份目录所在磁盘空间不足: 需要 {format_bytes(db_size)}，可用 {format_bytes(free)}{hint}，"
+            "无法完成备份（写入操作可选择“不备份，直接执行”）"
         )
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     dest = backup_dir / f"state.vscdb.{ts}.bak"
-    shutil.copy2(state_db, dest)
+    buf_size = 16 * 1024 * 1024  # 16 MB 分块复制，便于实时汇报进度
+    copied = 0
+    try:
+        if on_progress:
+            on_progress(0, db_size)
+        with state_db.open("rb") as src_f, dest.open("wb") as dst_f:
+            while True:
+                chunk = src_f.read(buf_size)
+                if not chunk:
+                    break
+                dst_f.write(chunk)
+                copied += len(chunk)
+                if on_progress:
+                    on_progress(copied, db_size)
+        shutil.copystat(state_db, dest)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     for suffix in ("-wal", "-shm"):
         sidecar = Path(str(state_db) + suffix)
         if sidecar.exists():
