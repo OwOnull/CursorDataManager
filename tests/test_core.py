@@ -17,7 +17,7 @@ from cursor_data_manager.db import (
 from cursor_data_manager.media import delete_media_files, list_project_images
 from cursor_data_manager.paths import get_cursor_paths
 from cursor_data_manager.scan import scan_projects
-from cursor_data_manager.transfer import export_bundle, import_bundle
+from cursor_data_manager.transfer import export_bundle, import_bundle, read_bundle_manifest
 
 
 def _create_mock_env(root: Path):
@@ -124,6 +124,35 @@ class TestCursorDataManager(unittest.TestCase):
             self.assertEqual(imp["restored_images"], 2)
             self.assertEqual(len(list_conversations(paths.state_db, workspace_id=ws_id)), 1)
             self.assertEqual(len(list_project_images(paths, workspace_id=ws_id)), 2)
+
+    def test_import_into_different_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths, ws_id = _create_mock_env(root)
+
+            # Second target project
+            other_ws = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            other_dir = paths.workspace_storage / other_ws
+            other_dir.mkdir(parents=True, exist_ok=True)
+            (other_dir / "workspace.json").write_text(
+                json.dumps({"folder": "file:///d%3A/Demo/OtherProject"}), encoding="utf-8"
+            )
+
+            bundle = root / "export.zip"
+            export_bundle(paths, bundle, workspace_id=ws_id)
+
+            # Remove original so target is the only place it could land
+            delete_conversations(paths.state_db, ["chat-1"], dry_run=False)
+            for m in list_project_images(paths, workspace_id=ws_id):
+                m.path.unlink()
+
+            imp = import_bundle(paths, bundle, target_workspace_id=other_ws, conflict="skip")
+            self.assertEqual(imp["imported_headers"], 1)
+            self.assertEqual(len(list_conversations(paths.state_db, workspace_id=other_ws)), 1)
+            self.assertEqual(len(list_conversations(paths.state_db, workspace_id=ws_id)), 0)
+            self.assertEqual(imp["restored_images"], 2)
+            self.assertEqual(len(list_project_images(paths, workspace_id=other_ws)), 2)
+            self.assertEqual(len(list_project_images(paths, workspace_id=ws_id)), 0)
 
 
 if __name__ == "__main__":

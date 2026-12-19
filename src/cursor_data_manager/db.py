@@ -31,6 +31,9 @@ class ConversationHeader:
     is_archived: bool
     is_subagent: bool
     raw_row: dict[str, Any]
+    files_changed: int = 0
+    lines_added: int = 0
+    lines_removed: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +48,9 @@ class ConversationHeader:
             "lastUpdatedAtIso": _ms_to_iso(self.last_updated_at),
             "isArchived": self.is_archived,
             "isSubagent": self.is_subagent,
+            "filesChanged": self.files_changed,
+            "linesAdded": self.lines_added,
+            "linesRemoved": self.lines_removed,
         }
 
 
@@ -172,6 +178,9 @@ def list_conversations(
                     is_archived=bool(raw.get("isArchived")),
                     is_subagent=bool(raw.get("isSubagent")),
                     raw_row=raw,
+                    files_changed=int(meta.get("filesChangedCount") or 0),
+                    lines_added=int(meta.get("totalLinesAdded") or 0),
+                    lines_removed=int(meta.get("totalLinesRemoved") or 0),
                 )
             )
             if limit is not None and len(results) >= limit:

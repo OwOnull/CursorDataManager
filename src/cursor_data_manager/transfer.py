@@ -160,6 +160,16 @@ def export_bundle(
     }
 
 
+def read_bundle_manifest(bundle_zip: Path) -> dict[str, Any]:
+    """读取导出包的 manifest.json（不解压、不写库），用于导入前预览。"""
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        try:
+            raw = zf.read("manifest.json")
+        except KeyError as exc:
+            raise ValueError("不是有效的导出数据包（缺少 manifest.json）") from exc
+    return json.loads(raw.decode("utf-8"))
+
+
 def import_bundle(
     paths: CursorPaths,
     bundle_zip: Path,
