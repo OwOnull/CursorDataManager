@@ -113,6 +113,20 @@ def count_conversations_by_workspace(state_db: Path) -> dict[str, int]:
         conn.close()
 
 
+def last_updated_by_workspace(state_db: Path) -> dict[str, int]:
+    """返回每个工作区最近一次对话更新时间（毫秒时间戳）。"""
+    ensure_schema(state_db)
+    conn = open_db(state_db, readonly=True)
+    try:
+        rows = conn.execute(
+            "SELECT COALESCE(workspaceId, 'unknown') AS ws, MAX(COALESCE(lastUpdatedAt, createdAt, 0)) AS ts "
+            "FROM composerHeaders GROUP BY ws"
+        ).fetchall()
+        return {row["ws"]: int(row["ts"] or 0) for row in rows}
+    finally:
+        conn.close()
+
+
 def list_conversations(
     state_db: Path,
     workspace_id: str | None = None,
@@ -238,6 +252,29 @@ def count_conversation_kv_rows(conn: sqlite3.Connection, composer_id: str) -> in
             (low, high),
         ).fetchone()[0]
     return total
+
+
+def composers_with_content(state_db: Path, composer_ids: list[str]) -> set[str]:
+    """返回其中仍含消息、代码快照等内容 KV 的 composerId（只读检查，逐个做前缀查询）。"""
+    ids = list(dict.fromkeys(cid for cid in composer_ids if cid))
+    if not ids:
+        return set()
+    conn = open_db(state_db, readonly=True)
+    try:
+        found: set[str] = set()
+        for cid in ids:
+            for prefix in _kv_prefixes_for_composer(cid):
+                low, high = _prefix_range(prefix)
+                hit = conn.execute(
+                    "SELECT 1 FROM cursorDiskKV WHERE key >= ? AND key < ? LIMIT 1",
+                    (low, high),
+                ).fetchone()
+                if hit is not None:
+                    found.add(cid)
+                    break
+        return found
+    finally:
+        conn.close()
 
 
 def edit_conversation(

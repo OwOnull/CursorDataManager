@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import zipfile
 from datetime import datetime
@@ -22,6 +23,44 @@ from cursor_data_manager.paths import CursorPaths, load_workspaces
 
 
 BUNDLE_VERSION = 1
+
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+_UUID_RE_B = re.compile(rb"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _collect_image_refs(
+    kv_rows: list[tuple[str, Any]],
+    uuids: set[str],
+    names: set[str],
+    plain_names: set[bytes] | None = None,
+) -> None:
+    """从消息（bubbleId）中收集被引用图片的 UUID 与文件名（context.selectedImages 等）。
+
+    直接在原始字节上匹配：UUID 是定长模式不会回溯；不含 UUID 的图片名按文件名精确查找。
+    消息里可能内嵌几十 MB 的 base64 数据，不能对全文做可变长度的正则提取。
+    """
+    for key, raw_val in kv_rows:
+        if not key.startswith("bubbleId:"):
+            continue
+        if isinstance(raw_val, (bytes, bytearray)):
+            data = bytes(raw_val)
+        else:
+            data = str(raw_val or "").encode("utf-8", errors="replace")
+        if b"mage" not in data:
+            continue
+        uuids.update(u.decode("ascii").lower() for u in _UUID_RE_B.findall(data))
+        if plain_names:
+            for nb in plain_names:
+                if nb in data:
+                    names.add(nb.decode("utf-8", errors="replace").lower())
+
+
+def _image_referenced(name: str, uuids: set[str], names: set[str]) -> bool:
+    low = name.lower()
+    if low in names:
+        return True
+    m = _UUID_RE.search(low)
+    return bool(m and m.group(0) in uuids)
 
 
 def _render_conversation_markdown(header: dict[str, Any], kv_rows: list[tuple[str, Any]]) -> str:
@@ -76,8 +115,17 @@ def export_bundle(
     include_images: bool = True,
     include_transcripts: bool = True,
     include_markdown: bool = True,
+    image_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Export selected workspace or conversations into a portable ZIP archive."""
+    """Export selected workspace or conversations into a portable ZIP archive.
+
+    image_mode: "referenced"（仅对话消息里引用到的图片）/ "all"（项目全部图片）/ "none"（不带图片）。
+    未指定时沿用 include_images：True 为 "all"，False 为 "none"。
+    """
+    if image_mode is None:
+        image_mode = "all" if include_images else "none"
+    if image_mode not in ("referenced", "all", "none"):
+        raise ValueError("图片导出方式只能是 referenced / all / none")
     ensure_schema(paths.state_db)
     workspaces = load_workspaces(paths)
 
@@ -95,6 +143,14 @@ def export_bundle(
     kv_payload: list[dict[str, Any]] = []
     exported_transcripts = 0
     exported_images = 0
+    ref_uuids: set[str] = set()
+    ref_names: set[str] = set()
+    media_list = (
+        list_project_images(paths, workspace_id=workspace_id, workspaces=workspaces)
+        if image_mode != "none" and workspace_id
+        else []
+    )
+    plain_names = {m.path.name.encode("utf-8") for m in media_list if not _UUID_RE.search(m.path.name)}
 
     conn = open_db(paths.state_db, readonly=True)
     try:
@@ -113,6 +169,8 @@ def export_bundle(
                 if include_markdown:
                     md = _render_conversation_markdown(conv.raw_row, kv_rows)
                     zf.writestr(f"markdown/{conv.composer_id}.md", md)
+                if image_mode == "referenced" and media_list:
+                    _collect_image_refs(kv_rows, ref_uuids, ref_names, plain_names)
 
                 # Export matching agent-transcripts if present
                 if include_transcripts:
@@ -126,11 +184,13 @@ def export_bundle(
                                     zf.write(f, f"transcripts/{c_ws.project_slug}/{rel.as_posix()}")
                                     exported_transcripts += 1
 
-            # Export project images
-            if include_images and workspace_id:
-                for media in list_project_images(paths, workspace_id=workspace_id, workspaces=workspaces):
+            if media_list:
+                for media in media_list:
+                    if image_mode == "referenced" and not _image_referenced(media.path.name, ref_uuids, ref_names):
+                        continue
                     arcname = f"images/{media.source}/{media.path.name}"
-                    zf.write(media.path, arcname)
+                    # 图片本身已是压缩格式（PNG/JPG/WebP），再 deflate 几乎不减小却很耗 CPU，直接存储
+                    zf.write(media.path, arcname, compress_type=zipfile.ZIP_STORED)
                     exported_images += 1
 
             manifest = {
@@ -144,6 +204,7 @@ def export_bundle(
                 "kvCount": len(kv_payload),
                 "transcriptFileCount": exported_transcripts,
                 "imageCount": exported_images,
+                "imageMode": image_mode,
             }
             zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             zf.writestr("db/composer_headers.json", json.dumps(headers_payload, ensure_ascii=False))
@@ -161,13 +222,35 @@ def export_bundle(
 
 
 def read_bundle_manifest(bundle_zip: Path) -> dict[str, Any]:
-    """读取导出包的 manifest.json（不解压、不写库），用于导入前预览。"""
+    """读取导出包的 manifest.json（不解压、不写库），并从 composer_headers.json 提取对话标题供预览。"""
     with zipfile.ZipFile(bundle_zip, "r") as zf:
         try:
             raw = zf.read("manifest.json")
         except KeyError as exc:
             raise ValueError("不是有效的导出数据包（缺少 manifest.json）") from exc
-    return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        names: list[str] = []
+        try:
+            headers = json.loads(zf.read("db/composer_headers.json").decode("utf-8"))
+            if isinstance(headers, list):
+                headers.sort(key=lambda h: int(h.get("lastUpdatedAt") or h.get("createdAt") or 0), reverse=True)
+                for h in headers:
+                    val = h.get("value")
+                    if isinstance(val, str):
+                        try:
+                            meta = json.loads(val)
+                        except Exception:
+                            meta = {}
+                    elif isinstance(val, dict):
+                        meta = val
+                    else:
+                        meta = {}
+                    title = str(meta.get("name") or "").strip() or "(无标题)"
+                    names.append(title)
+        except (KeyError, ValueError):
+            pass
+        data["conversationNames"] = names
+        return data
 
 
 def import_bundle(

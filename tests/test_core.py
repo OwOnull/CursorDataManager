@@ -154,6 +154,68 @@ class TestCursorDataManager(unittest.TestCase):
             self.assertEqual(len(list_project_images(paths, workspace_id=other_ws)), 2)
             self.assertEqual(len(list_project_images(paths, workspace_id=ws_id)), 0)
 
+    def test_export_image_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths, ws_id = _create_mock_env(root)
+            img_uuid = "11111111-2222-3333-4444-555555555555"
+            ws_img = paths.workspace_storage / ws_id / "images" / f"image-{img_uuid}.png"
+            ws_img.write_bytes(b"\x89PNG\r\n\x1a\nref")
+            asset_copy = paths.projects_dir / "d-Demo-MyProject" / "assets" / f"image-{img_uuid}.png"
+            asset_copy.write_bytes(b"\x89PNG\r\n\x1a\nref")
+            bubble = {
+                "type": 1,
+                "text": "look at this",
+                "context": {"selectedImages": [{"uuid": img_uuid, "path": str(ws_img)}]},
+            }
+            conn = sqlite3.connect(str(paths.state_db))
+            conn.execute(
+                "INSERT INTO cursorDiskKV VALUES (?, ?)",
+                ("bubbleId:chat-1:b2", json.dumps(bubble).encode("utf-8")),
+            )
+            conn.commit()
+            conn.close()
+
+            # 项目共 4 张图：shot1、asset1 未被引用；两份 image-<uuid> 被引用
+            expected = {"referenced": 2, "all": 4, "none": 0}
+            for mode, count in expected.items():
+                bundle = root / f"export-{mode}.zip"
+                exp = export_bundle(paths, bundle, workspace_id=ws_id, composer_ids=["chat-1"], image_mode=mode)
+                self.assertEqual(exp["images"], count, mode)
+                self.assertEqual(read_bundle_manifest(bundle)["imageMode"], mode)
+
+            with self.assertRaises(ValueError):
+                export_bundle(paths, root / "bad.zip", workspace_id=ws_id, image_mode="bogus")
+
+
+    def test_full_backup_compression(self) -> None:
+        from cursor_data_manager.full_backup import create_full_backup, list_full_backups
+        import zipfile as _zf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths, ws_id = _create_mock_env(root)
+            # 加一个较大的文本文件，确认文本仍然被压缩
+            big_txt = paths.workspace_storage / ws_id / "big.json"
+            big_txt.write_text(json.dumps({"k": "abc" * 20000}), encoding="utf-8")
+
+            backup_root = root / "backups"
+            res = create_full_backup(paths, backup_root)
+            items = list_full_backups(backup_root)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0]["valid"])
+
+            with _zf.ZipFile(Path(res["path"]) / "others.zip") as zf:
+                types = {i.filename: i.compress_type for i in zf.infolist()}
+            png = [n for n in types if n.endswith(".png")]
+            txt = [n for n in types if n.endswith("big.json")]
+            self.assertTrue(png, "应包含图片文件")
+            for n in png:
+                self.assertEqual(types[n], _zf.ZIP_STORED, n)
+            self.assertTrue(txt, "应包含文本文件")
+            for n in txt:
+                self.assertEqual(types[n], _zf.ZIP_DEFLATED, n)
+
 
 if __name__ == "__main__":
     unittest.main()
