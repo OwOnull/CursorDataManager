@@ -57,6 +57,12 @@ from cursor_data_manager.usage import (
     load_analysis,
     save_analysis,
 )
+from cursor_data_manager.grok_migrate import (
+    assert_grok_store_idle,
+    list_grok_workspaces,
+    migrate_workspace,
+    preview_workspace_migration,
+)
 from cursor_data_manager.transfer import export_bundle, import_bundle, read_bundle_manifest
 
 
@@ -118,6 +124,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Cursor Data Manager</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230284c7'/%3E%3Cpath d='M16 22a4 4 0 0 1 4-4h10l4 4h10a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H20a4 4 0 0 1-4-4V22z' fill='%23fff' fill-opacity='.95'/%3E%3Crect x='23' y='31' width='18' height='3.5' rx='1.75' fill='%230284c7'/%3E%3Crect x='23' y='38' width='12' height='3.5' rx='1.75' fill='%230284c7'/%3E%3C/svg%3E" />
 <style>
   :root {
     --bg:#ffffff; --panel:#f8fafc; --panel2:#f1f5f9; --border:#e2e8f0;
@@ -512,6 +519,63 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal-mask" id="migrateModal" onclick="if(event.target===this) closeMigrate()">
+  <div class="modal">
+    <div class="modal-head">
+      <span>迁移工作区</span>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>1. 当前工作区</span>
+        <select id="migrateSource" onchange="refreshMigratePreview()"></select>
+      </label>
+      <div class="field">
+        <span>2. 目标目录</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <input type="text" id="migrateTargetInput" placeholder="可直接输入，例如 E:\\Work\\MyApp；不存在会自动创建" style="flex:1;min-width:0;" oninput="onMigrateTargetTyped()" />
+          <button type="button" onclick="pickMigrateTarget()" style="flex-shrink:0;">选择文件夹</button>
+        </div>
+      </div>
+      <div class="info-box" id="migrateInfo">请选择要迁移的工作区和新目录。新目录没有数据时可以复制旧目录数据；新目录已有数据时可以覆盖。复制或覆盖都不会决定是否删除旧目录。</div>
+      <label id="migrateCopyRow" style="display:none;gap:8px;align-items:center;font-size:13px;">
+        <input type="checkbox" id="migrateCopyData" checked /> 复制数据到新目录
+      </label>
+      <label id="migrateOverwriteRow" style="display:none;gap:8px;align-items:center;font-size:13px;">
+        <input type="checkbox" id="migrateOverwrite" /> 覆盖新目录数据（新目录现有数据会被删除）
+      </label>
+      <label id="migrateDeleteRow" style="display:none;gap:8px;align-items:center;font-size:13px;">
+        <input type="checkbox" id="migrateDeleteOld" /> 迁移后删除旧目录
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closeMigrate()">取消</button>
+      <button class="primary" id="btnDoMigrate" onclick="doMigrateWorkspace()" disabled>开始迁移</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="pathModal" onclick="if(event.target===this) closePathAsk(null)">
+  <div class="modal" style="width:520px;">
+    <div class="modal-head">
+      <span id="pathAskTitle">选择目录</span>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <span>目录路径</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <input type="text" id="pathAskInput" placeholder="可直接输入绝对路径；不存在会自动创建" style="flex:1;min-width:0;" />
+          <button type="button" onclick="browsePathAsk()" style="flex-shrink:0;">选择文件夹</button>
+        </div>
+      </div>
+      <div class="muted" style="font-size:12px;line-height:1.5;">可以手动输入，也可以点“选择文件夹”。目录不存在时会自动创建。</div>
+    </div>
+    <div class="modal-foot">
+      <button onclick="closePathAsk(null)">取消</button>
+      <button class="primary" onclick="submitPathAsk()">确定</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="dialogModal" onclick="if(event.target===this) closeDialog(null)">
   <div class="modal" style="width:440px;">
     <div class="modal-head">
@@ -760,7 +824,7 @@ window.addEventListener('beforeunload', e => {
 });
 
 async function api(url, opts = {}) {
-  const isWrite = opts.method === 'POST' && WRITE_PREFIXES.some(p => url.startsWith(p));
+  const isWrite = opts.method === 'POST' && (url === '/api/grok/migrate' || WRITE_PREFIXES.some(p => url.startsWith(p)));
   if (isWrite) showBusy(READONLY_PREFIXES.some(p => url.startsWith(p)));
   try {
     const res = await fetch(url, opts);
@@ -844,19 +908,54 @@ function submitDialog() {
 let bkResolver = null;
 let bkCurrentOp = '';
 
-async function chooseBackupDir(onUpdated) {
-  const cur = (statusData && statusData.backupDir) || '';
-  let chosen = '';
+let pathAskResolver = null;
+
+function askPath(title, initial) {
+  return new Promise(resolve => {
+    pathAskResolver = resolve;
+    $('pathAskTitle').textContent = title;
+    $('pathAskInput').value = initial || '';
+    $('pathModal').style.display = 'flex';
+    setTimeout(() => { $('pathAskInput').focus(); $('pathAskInput').select(); }, 20);
+  });
+}
+
+function closePathAsk(val) {
+  $('pathModal').style.display = 'none';
+  if (pathAskResolver) { const r = pathAskResolver; pathAskResolver = null; r(val); }
+}
+
+function submitPathAsk() {
+  const val = ($('pathAskInput').value || '').trim();
+  if (!val) return toast('请输入或选择目录', true);
+  closePathAsk(val);
+}
+
+async function browseFolder(initial) {
   if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder) {
     try {
-      chosen = await window.pywebview.api.pick_folder(cur);
+      const chosen = await window.pywebview.api.pick_folder(initial || '');
+      if (chosen) return chosen;
+      return '';
     } catch {}
-    if (!chosen) return;
-  } else {
-    const inp = await uiPrompt('设置备份目录（请输入绝对路径，如 E:\\\\CursorBackups）', cur);
-    if (!inp || !inp.trim()) return;
-    chosen = inp.trim();
   }
+  const r = await post('/api/pick-folder', {initial: initial || ''});
+  return (r && r.path) || '';
+}
+
+async function browsePathAsk() {
+  try {
+    const chosen = await browseFolder($('pathAskInput').value.trim());
+    if (chosen) $('pathAskInput').value = chosen;
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function chooseBackupDir(onUpdated) {
+  const cur = (statusData && statusData.backupDir) || '';
+  const chosen = await askPath('设置备份目录', cur);
+  if (!chosen) return;
   try {
     let r = await post('/api/settings/backup-dir', {path: chosen});
     if (r.needsChoice) {
@@ -1153,6 +1252,7 @@ function showCtxMenu(e, items) {
 function showProjectContextMenu(e, p) {
   showCtxMenu(e, [
     {label: '打开项目目录', disabled: !p.folderPath, action: () => openFolder('project_folder', '', p.workspaceId)},
+    {label: '迁移工作区', disabled: !p.folderPath || cursorRunning, action: () => openMigrateWorkspace(p.folderPath)},
     {label: '打开 Cursor 存储目录', action: () => openFolder('cursor_project_dir', '', p.workspaceId)},
     {sep: true},
     {label: '导出整个项目', action: () => exportChats(null, p.workspaceId)},
@@ -1911,6 +2011,153 @@ function winClose() {
   if (window.pywebview && window.pywebview.api) window.pywebview.api.close();
 }
 
+let migrateTarget = '';
+let migratePreview = null;
+
+async function openMigrateWorkspace(preferredPath) {
+  migrateTarget = '';
+  migratePreview = null;
+  $('migrateTargetInput').value = '';
+  $('migrateCopyData').checked = true;
+  $('migrateOverwrite').checked = false;
+  $('migrateDeleteOld').checked = false;
+  $('migrateCopyRow').style.display = 'none';
+  $('migrateOverwriteRow').style.display = 'none';
+  $('migrateDeleteRow').style.display = 'none';
+  $('btnDoMigrate').disabled = true;
+  $('migrateInfo').textContent = '请选择要迁移的工作区和新目录。新目录没有数据时可以复制旧目录数据；新目录已有数据时可以覆盖。复制或覆盖都不会决定是否删除旧目录。';
+  try {
+    const items = await (await fetch('/api/grok/workspaces')).json();
+    if (items.error) throw new Error(items.error);
+    const sel = $('migrateSource');
+    if (!items.length) {
+      sel.innerHTML = '<option value="">没有找到带路径的 Grok Build 工作区</option>';
+    } else {
+      sel.innerHTML = items.map(it => {
+        const flag = it.folderExists ? '' : '（目录已不存在）';
+        return `<option value="${esc(it.path)}">${esc(it.name)} · ${it.sessionCount} 个对话${flag}</option>`;
+      }).join('');
+      if (preferredPath) {
+        const hit = items.find(it => it.path.toLowerCase() === String(preferredPath).toLowerCase());
+        if (hit) sel.value = hit.path;
+      }
+    }
+    $('migrateModal').style.display = 'flex';
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function closeMigrate() {
+  $('migrateModal').style.display = 'none';
+}
+
+let migrateTypeTimer = null;
+function onMigrateTargetTyped() {
+  migrateTarget = ($('migrateTargetInput').value || '').trim();
+  clearTimeout(migrateTypeTimer);
+  migrateTypeTimer = setTimeout(() => refreshMigratePreview(), 250);
+}
+
+async function pickMigrateTarget() {
+  try {
+    const chosen = await browseFolder(migrateTarget || $('migrateSource').value || '');
+    if (!chosen) return;
+    migrateTarget = chosen;
+    $('migrateTargetInput').value = chosen;
+    await refreshMigratePreview();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+let migratePreviewSeq = 0;
+
+async function refreshMigratePreview() {
+  const seq = ++migratePreviewSeq;
+  const prev = migratePreview;
+  migratePreview = null;
+  $('btnDoMigrate').disabled = true;
+  const oldPath = $('migrateSource').value;
+  if (!oldPath || !migrateTarget) {
+    $('migrateCopyRow').style.display = 'none';
+    $('migrateOverwriteRow').style.display = 'none';
+    $('migrateDeleteRow').style.display = 'none';
+    $('migrateCopyData').checked = true;
+    $('migrateOverwrite').checked = false;
+    $('migrateDeleteOld').checked = false;
+    return;
+  }
+  try {
+    const p = await post('/api/grok/migrate-preview', {oldPath, newPath: migrateTarget});
+    if (seq !== migratePreviewSeq) return;
+    migratePreview = p;
+    const modeText = p.newHasData
+      ? '新目录已有数据。可选择覆盖新目录数据，覆盖后新目录现有数据会被删除。'
+      : (p.canCopy
+        ? '新目录没有数据。可选择把旧目录数据复制到新目录。'
+        : '新目录没有可复制的旧目录数据，将改写工作区记录，并在目标不存在时自动创建目录。');
+    const delText = p.canDeleteOld ? '\\n旧目录仍在，可选择迁移后是否删除。删除旧目录与复制或覆盖互不影响。' : '';
+    const conflict = p.projectConflict ? '\\n新路径的项目数据目录已存在，需要先处理后再迁移。' : '';
+    $('migrateInfo').style.whiteSpace = 'pre-line';
+    $('migrateInfo').textContent =
+      `${modeText}\\n对话 ${p.sessionCount} 个\\n原目录：${p.oldPath}\\n新目录：${p.newPath}${delText}${conflict}`;
+    $('migrateCopyRow').style.display = p.canCopy ? 'flex' : 'none';
+    $('migrateOverwriteRow').style.display = p.canOverwrite ? 'flex' : 'none';
+    $('migrateDeleteRow').style.display = p.canDeleteOld ? 'flex' : 'none';
+    if (!prev || prev.canCopy !== p.canCopy) $('migrateCopyData').checked = true;
+    if (!prev || prev.canOverwrite !== p.canOverwrite) $('migrateOverwrite').checked = false;
+    if (!prev || prev.canDeleteOld !== p.canDeleteOld) $('migrateDeleteOld').checked = false;
+    $('btnDoMigrate').disabled = !!p.projectConflict;
+  } catch (err) {
+    if (seq !== migratePreviewSeq) return;
+    $('migrateCopyRow').style.display = 'none';
+    $('migrateOverwriteRow').style.display = 'none';
+    $('migrateDeleteRow').style.display = 'none';
+    $('migrateInfo').textContent = err.message;
+  }
+}
+
+async function doMigrateWorkspace() {
+  if (!migratePreview) return;
+  if (cursorRunning) return toast('请先完全退出 Grok Build 再迁移工作区', true);
+  const del = !!$('migrateDeleteOld').checked && migratePreview.canDeleteOld;
+  const copyData = !!$('migrateCopyData').checked && migratePreview.canCopy;
+  const overwriteNew = !!$('migrateOverwrite').checked && migratePreview.canOverwrite;
+  const ok = await uiConfirm(
+    '确认迁移工作区',
+    `将把工作区从\\n${migratePreview.oldPath}\\n迁移到\\n${migratePreview.newPath}\\n\\n` +
+    (overwriteNew ? '将删除新目录现有数据，并用旧目录数据覆盖。\\n' : '') +
+    (copyData ? '将把旧目录数据复制到新目录。\\n' : '') +
+    (!copyData && !overwriteNew ? '代码目录不会复制或覆盖，只改写工作区记录。\\n' : '') +
+    (del ? '迁移成功后会删除旧目录。\\n' : '迁移后会保留旧目录。\\n') +
+    (del && !copyData && !overwriteNew && !migratePreview.newHasData ? '新目录目前没有这份代码数据，删除旧目录后旧目录中的代码会被删除。\\n' : '') +
+    '对话正文不会改写。请确认 Grok Build 已完全退出。',
+    '开始迁移',
+    true
+  );
+  if (!ok) return;
+  closeMigrate();
+  try {
+    const r = await post('/api/grok/migrate', {
+      oldPath: migratePreview.oldPath,
+      newPath: migratePreview.newPath,
+      deleteOld: del,
+      copyData,
+      overwriteNew,
+    });
+    const extra = (r.overwroteNew ? '，已覆盖新目录数据' : (r.copiedFolder ? '，已复制代码到新目录' : ''))
+      + (r.deletedOld ? '，已删除旧目录' : '');
+    if (r.deleteError) {
+      toast(`已迁移 ${r.updatedSessions} 个对话，但旧目录没有删干净：${r.deleteError}`, true);
+    } else {
+      toast(`已迁移 ${r.updatedSessions} 个对话到新目录${extra}`);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 loadHome(false).catch(err => toast(err.message, true));
 loadUsageStatus().catch(() => {});
 </script>
@@ -1964,6 +2211,7 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
     write_titles["/api/db-backup/delete"] = "正在删除单库备份"
     write_titles["/api/db-backup/restore"] = "正在还原单库备份"
     write_titles["/api/export-backup/delete"] = "正在删除导出包"
+    write_titles["/api/grok/migrate"] = "正在迁移工作区"
     usage_path = PROJECT_ROOT / "logs" / "usage_last.json"
     usage_state: dict[str, object] = {"running": False, "stage": "", "error": None, "startedAt": 0.0}
 
@@ -2090,6 +2338,8 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
             try:
                 if parsed.path == "/":
                     self._send(HTTPStatus.OK, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                elif parsed.path == "/api/grok/workspaces":
+                    self._json(list_grok_workspaces())
                 elif parsed.path == "/api/full-backup/list":
                     bdir = get_backup_dir()
                     self._json(
@@ -2627,6 +2877,37 @@ def create_server(paths: CursorPaths, host: str = "127.0.0.1", port: int = 0) ->
                         None,
                     )
                     self._json({**vacuum_db(paths.state_db, temp_dir=get_backup_dir()), "backup": backup})
+                elif parsed.path == "/api/pick-folder":
+                    body = self._read_json()
+                    chosen = pick_folder_dialog(str(body.get("initial") or ""))
+                    self._json({"path": chosen})
+                elif parsed.path == "/api/grok/migrate-preview":
+                    body = self._read_json()
+                    self._json(
+                        preview_workspace_migration(
+                            str(body.get("oldPath") or ""),
+                            str(body.get("newPath") or ""),
+                            workspace_storage=paths.workspace_storage,
+                        )
+                    )
+                elif parsed.path == "/api/grok/migrate":
+                    assert_cursor_not_running()
+                    try:
+                        assert_grok_store_idle()
+                    except RuntimeError as exc:
+                        raise ValueError(str(exc)) from exc
+                    body = self._read_json()
+                    res = migrate_workspace(
+                        str(body.get("oldPath") or ""),
+                        str(body.get("newPath") or ""),
+                        delete_old=bool(body.get("deleteOld", False)),
+                        copy_data=bool(body.get("copyData", True)),
+                        overwrite_new=bool(body.get("overwriteNew", False)),
+                        workspace_storage=paths.workspace_storage,
+                        backup_root=get_backup_dir(),
+                        on_progress=set_task,
+                    )
+                    self._json(res)
                 elif parsed.path == "/api/open-folder":
                     body = self._read_json()
                     target = _resolve_open_target(
@@ -2690,6 +2971,54 @@ def _resolve_open_target(
     if not target.exists():
         raise FileNotFoundError(f"目录不存在: {target}")
     return target
+
+
+def pick_folder_dialog(initial_dir: str = "") -> str:
+    """弹出系统文件夹选择框。独立进程运行，避免卡住本地服务线程。"""
+    script = (
+        "import ctypes, sys\n"
+        "if sys.platform == 'win32':\n"
+        "    try:\n"
+        "        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))\n"
+        "    except Exception:\n"
+        "        try:\n"
+        "            ctypes.windll.shcore.SetProcessDpiAwareness(2)\n"
+        "        except Exception:\n"
+        "            try:\n"
+        "                ctypes.windll.user32.SetProcessDPIAware()\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "from tkinter import PhotoImage, Tk, filedialog\n"
+        "root = Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "try:\n"
+        "    icon = PhotoImage(width=32, height=32)\n"
+        "    icon.put('#0284c7', to=(2, 2, 30, 30))\n"
+        "    icon.put('#ffffff', to=(7, 9, 15, 12))\n"
+        "    icon.put('#ffffff', to=(7, 11, 25, 24))\n"
+        "    icon.put('#0284c7', to=(10, 16, 22, 18))\n"
+        "    icon.put('#0284c7', to=(10, 20, 18, 22))\n"
+        "    root.iconphoto(True, icon)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "chosen = filedialog.askdirectory(initialdir=sys.argv[1] if len(sys.argv) > 1 else '')\n"
+        "sys.stdout.write(chosen or '')\n"
+    )
+    initial = initial_dir.strip()
+    if initial and not Path(initial).is_dir():
+        parent = str(Path(initial).parent)
+        initial = parent if Path(parent).is_dir() else ""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, initial],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip() or "无法打开文件夹选择框"
+        raise RuntimeError(err)
+    return (proc.stdout or "").strip()
 
 
 def _open_in_explorer(target: Path) -> None:
